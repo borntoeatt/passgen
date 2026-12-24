@@ -24,6 +24,19 @@ spec:
           ports:
             - name: http
               containerPort: 8080
+          env:
+            # Cloudflare → NPM → Traefik: the visitor's IP is in CF-Connecting-IP.
+            # Without this, all visitors share the proxy's rate limit.
+            - name: CLIENT_IP_HEADER
+              value: CF-Connecting-IP
+            # Optional: turns on the higher limit for clients that send this key
+            # as X-API-Key. Without the Secret there is no trusted tier.
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: passgen-api-key
+                  key: API_KEY
+                  optional: true
           resources:
             requests:
               cpu: 50m
