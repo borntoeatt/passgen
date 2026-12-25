@@ -14,7 +14,10 @@
 """
 
 from flask import Flask, request, jsonify, render_template
-import random
+import hmac
+import ipaddress
+import os
+import secrets
 import string
 import time
 import logging
@@ -38,10 +41,19 @@ These values keep your API safe from spam or abuse.
 RATE_LIMIT_WINDOW = 60          # seconds
 PUBLIC_RATE_LIMIT = 60          # per IP per window
 TRUSTED_RATE_LIMIT = 300        # higher limit for API key users
-API_KEY = "CHANGE_ME_API_KEY"   # optional — set your own key
+
+# Optional key for the trusted limit, sent by clients in the X-API-Key header.
+# Unset or empty means there is no trusted tier.
+API_KEY = os.environ.get("API_KEY", "").strip()
+
+# Behind proxies, remote_addr is the nearest proxy, not the visitor. This names
+# the header that holds the visitor's IP. Only set it to a header the proxy
+# always overwrites, otherwise visitors can fake it.
+CLIENT_IP_HEADER = os.environ.get("CLIENT_IP_HEADER", "").strip()
 
 # Per-IP request timestamps
 rate_buckets = {}  # { ip: deque([timestamps]) }
+last_cleanup = 0.0
 
 
 # ===============================================================
@@ -76,8 +88,46 @@ logging.basicConfig(level=logging.INFO)
 
 
 # ===============================================================
-#  RATE LIMIT FUNCTION
+#  RATE LIMIT FUNCTIONS
 # ===============================================================
+def get_client_ip():
+    """
+    Returns the address to rate limit by: the configured header if it holds
+    a valid IP, otherwise the connecting address.
+    IPv6 is cut to its /64, because one subscriber usually owns a whole /64.
+    """
+    candidates = [request.remote_addr]
+    if CLIENT_IP_HEADER:
+        candidates.insert(0, request.headers.get(CLIENT_IP_HEADER))
+
+    for candidate in candidates:
+        try:
+            ip = ipaddress.ip_address((candidate or "").strip())
+        except ValueError:
+            continue
+        if ip.version == 6:
+            return str(ipaddress.ip_network((int(ip), 64), strict=False))
+        return str(ip)
+    return "unknown"
+
+
+def is_trusted_request():
+    """True only if a key is configured and the client sent the same one."""
+    provided = request.headers.get("X-API-Key", "")
+    return bool(API_KEY) and hmac.compare_digest(provided.encode(), API_KEY.encode())
+
+
+def drop_idle_buckets(now):
+    """Once per window, forget IPs with no recent requests so memory stays bounded."""
+    global last_cleanup
+    if now - last_cleanup < RATE_LIMIT_WINDOW:
+        return
+    last_cleanup = now
+    for ip in [ip for ip, b in rate_buckets.items()
+               if not b or now - b[-1] > RATE_LIMIT_WINDOW]:
+        del rate_buckets[ip]
+
+
 def check_rate_limit(ip: str, is_trusted: bool):
     """
     Implements a sliding-window rate limit:
@@ -87,6 +137,7 @@ def check_rate_limit(ip: str, is_trusted: bool):
     """
     now = time.time()
     limit = TRUSTED_RATE_LIMIT if is_trusted else PUBLIC_RATE_LIMIT
+    drop_idle_buckets(now)
 
     if ip not in rate_buckets:
         rate_buckets[ip] = deque()
@@ -113,7 +164,7 @@ def check_rate_limit(ip: str, is_trusted: bool):
 # ===============================================================
 def generate_password(length, upper, nums, special):
     """
-    Generates a secure random password.
+    Generates a password from the operating system's secure random source.
     Ensures at least one character from each selected character group.
     """
 
@@ -142,14 +193,14 @@ def generate_password(length, upper, nums, special):
 
     # Guarantee at least one character from each required group
     for group in required_groups:
-        password_chars.append(random.choice(group))
+        password_chars.append(secrets.choice(group))
 
     # Fill remaining characters
     for _ in range(len(password_chars), length):
-        password_chars.append(random.choice(chars))
+        password_chars.append(secrets.choice(chars))
 
     # Randomize order
-    random.shuffle(password_chars)
+    secrets.SystemRandom().shuffle(password_chars)
 
     return "".join(password_chars)
 
@@ -174,14 +225,8 @@ def home():
 # ---------------------------------------------------------------
 @app.route("/api/generate")
 def api_generate():
-    client_ip = request.remote_addr or "unknown"
-
-    # Check API key
-    provided_key = request.args.get("api_key")
-    is_trusted = provided_key == API_KEY
-
     # Rate limit check
-    allowed, retry_after = check_rate_limit(client_ip, is_trusted)
+    allowed, retry_after = check_rate_limit(get_client_ip(), is_trusted_request())
     if not allowed:
         return jsonify({
             "error": "Rate limit exceeded",
@@ -225,10 +270,10 @@ def api_generate():
     stats["total_passwords_generated"] += len(passwords)
     stats["last_request_ts"] = time.time()
 
-    # Log generation request
+    # Log generation request (without the visitor's IP)
     app.logger.info(
-        "Generated %s password(s) | ip=%s | length=%s | upper=%s | nums=%s | special=%s",
-        len(passwords), client_ip, length, upper, nums, special
+        "Generated %s password(s) | length=%s | upper=%s | nums=%s | special=%s",
+        len(passwords), length, upper, nums, special
     )
 
     return jsonify({"passwords": passwords})
